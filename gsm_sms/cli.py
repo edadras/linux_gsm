@@ -38,6 +38,15 @@ def main(argv: list[str] | None = None) -> int:
     _add_common(p_send)
     p_send.add_argument("--to", required=True, help="destination number, e.g. +98912...")
     p_send.add_argument("--text", required=True, help="message body")
+    p_send.add_argument("--report", action="store_true",
+                        help="request a delivery report")
+
+    p_ussd = sub.add_parser("ussd", help="run a USSD code, e.g. *123# for balance")
+    _add_common(p_ussd)
+    p_ussd.add_argument("--code", required=True, help="USSD code, e.g. '*123#'")
+
+    p_reports = sub.add_parser("reports", help="show stored delivery reports")
+    _add_common(p_reports)
 
     p_list = sub.add_parser("list", help="list stored messages")
     _add_common(p_list)
@@ -72,8 +81,20 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"Network registered: {modem.network_registered()}")
             elif args.command == "send":
                 modem.wait_for_network()
-                modem.send_sms(args.to, args.text)
-                print(f"Sent to {args.to}.")
+                refs = modem.send_sms(args.to, args.text, request_status=args.report)
+                suffix = f" (reference(s): {refs})" if refs else ""
+                print(f"Sent to {args.to}.{suffix}")
+            elif args.command == "ussd":
+                modem.wait_for_network()
+                print(modem.send_ussd(args.code))
+            elif args.command == "reports":
+                reports = modem.read_status_reports()
+                if not reports:
+                    print("No delivery reports in storage.")
+                for r in reports:
+                    mark = "✓" if r.delivered else "✗"
+                    print(f"{mark} ref={r.reference} to {r.recipient}: "
+                          f"{r.status_text} (at {r.discharge_time})")
             elif args.command == "list":
                 for sms in modem.read_all_sms(only_unread=args.unread):
                     print(f"[{','.join(map(str, sms.all_indices))}] "

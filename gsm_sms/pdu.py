@@ -173,9 +173,17 @@ def _decode_number(addr_len: int, toa: int, swapped_hex: str) -> str:
 
 # --- SMS-SUBMIT (sending) --------------------------------------------------
 
-def _build_submit(number: str, text: str, use_ucs2: bool, udh: bytes | None) -> tuple[str, int]:
+def _build_submit(
+    number: str,
+    text: str,
+    use_ucs2: bool,
+    udh: bytes | None,
+    request_status: bool = False,
+) -> tuple[str, int]:
     smsc = "00"  # use the SMSC stored on the SIM
     first_octet = 0x11 | (0x40 if udh else 0x00)  # SUBMIT, rel. VP, UDHI if UDH
+    if request_status:
+        first_octet |= 0x20  # TP-SRR: request a status (delivery) report
     tp_mr = 0x00
     addr_len, toa, swapped = _encode_number(number)
     tp_pid = 0x00
@@ -200,7 +208,7 @@ def _build_submit(number: str, text: str, use_ucs2: bool, udh: bytes | None) -> 
     return smsc + tpdu_hex, len(tpdu_hex) // 2
 
 
-def encode_submit(number: str, text: str) -> tuple[str, int]:
+def encode_submit(number: str, text: str, request_status: bool = False) -> tuple[str, int]:
     """Encode a single SMS-SUBMIT PDU (no concatenation).
 
     Returns (pdu_hex, tpdu_length) where tpdu_length is the octet count
@@ -208,7 +216,7 @@ def encode_submit(number: str, text: str) -> tuple[str, int]:
     :func:`encode_submit_parts` for messages that may exceed one SMS.
     """
     use_ucs2 = not can_encode_gsm7(text)
-    return _build_submit(number, text, use_ucs2, udh=None)
+    return _build_submit(number, text, use_ucs2, udh=None, request_status=request_status)
 
 
 def _split_gsm7(text: str, budget_septets: int) -> list[str]:
@@ -245,11 +253,14 @@ def _split_ucs2(text: str, budget_octets: int) -> list[str]:
     return parts
 
 
-def encode_submit_parts(number: str, text: str, ref: int = 0) -> list[tuple[str, int]]:
+def encode_submit_parts(
+    number: str, text: str, ref: int = 0, request_status: bool = False
+) -> list[tuple[str, int]]:
     """Encode an SMS as one or more SMS-SUBMIT PDUs, splitting long messages.
 
     ``ref`` is the concatenation reference number (0-255) shared by the parts
-    of one multipart message. Returns a list of (pdu_hex, tpdu_length).
+    of one multipart message. If ``request_status`` is set, a delivery (status)
+    report is requested for each part. Returns a list of (pdu_hex, tpdu_length).
     """
     use_ucs2 = not can_encode_gsm7(text)
 
@@ -261,14 +272,16 @@ def encode_submit_parts(number: str, text: str, ref: int = 0) -> list[tuple[str,
         chunks = None if fits_single else _split_gsm7(text, GSM7_MULTIPART_SEPTETS)
 
     if chunks is None:
-        return [_build_submit(number, text, use_ucs2, udh=None)]
+        return [_build_submit(number, text, use_ucs2, udh=None,
+                              request_status=request_status)]
 
     total = len(chunks)
     parts: list[tuple[str, int]] = []
     for seq, chunk in enumerate(chunks, start=1):
         # UDH: concatenated short messages, 8-bit reference.
         udh = bytes([0x05, 0x00, 0x03, ref & 0xFF, total, seq])
-        parts.append(_build_submit(number, chunk, use_ucs2, udh=udh))
+        parts.append(_build_submit(number, chunk, use_ucs2, udh=udh,
+                                   request_status=request_status))
     return parts
 
 
@@ -373,3 +386,103 @@ def decode_deliver(pdu_hex: str) -> IncomingSms:
 
     return IncomingSms(sender=sender, timestamp=scts, text=text,
                        ref=ref, total=total, seq=seq)
+
+
+# --- PDU type discrimination -----------------------------------------------
+
+# TP-MTI values (in the deliver/receive direction).
+MTI_DELIVER = 0
+MTI_STATUS_REPORT = 2
+
+
+def pdu_mti(pdu_hex: str) -> int:
+    """Return the TP-MTI of a received PDU (skipping the SMSC field)."""
+    data = bytes.fromhex(pdu_hex.strip())
+    smsc_len = data[0]
+    return data[1 + smsc_len] & 0x03
+
+
+# --- SMS-STATUS-REPORT (delivery report) -----------------------------------
+
+@dataclass
+class StatusReport:
+    reference: int        # TP-MR this report refers to (matches AT+CMGS reply)
+    recipient: str        # the number the original message was sent to
+    sent_time: str        # SCTS — when the SC received the original message
+    discharge_time: str   # when the message reached its final state
+    status: int           # raw TP-STATUS byte
+    delivered: bool       # True if the message was delivered successfully
+    status_text: str      # human-readable description
+
+
+def _status_report_text(status: int) -> tuple[bool, str]:
+    if status == 0x00:
+        return True, "delivered"
+    if status in (0x01, 0x02, 0x03):
+        return True, "delivered (forwarded/replaced)"
+    if 0x20 <= status <= 0x2F:
+        return False, "temporary error, retrying"
+    if 0x40 <= status <= 0x4F:
+        return False, "permanent error"
+    if 0x60 <= status <= 0x6F:
+        return False, "temporary error, no more retries"
+    return False, f"unknown status 0x{status:02X}"
+
+
+def decode_status_report(pdu_hex: str) -> StatusReport:
+    """Parse an SMS-STATUS-REPORT PDU (TP-MTI = 10)."""
+    data = bytes.fromhex(pdu_hex.strip())
+    idx = 0
+    smsc_len = data[idx]
+    idx += 1 + smsc_len
+
+    idx += 1  # first octet (MTI = status report)
+    reference = data[idx]
+    idx += 1
+
+    ra_len = data[idx]
+    idx += 1
+    ra_toa = data[idx]
+    idx += 1
+    ra_octets = (ra_len + 1) // 2
+    ra_swapped = data[idx:idx + ra_octets].hex().upper()
+    idx += ra_octets
+    recipient = _decode_number(ra_len, ra_toa, ra_swapped)
+
+    scts = _decode_scts(data[idx:idx + 7])
+    idx += 7
+    discharge = _decode_scts(data[idx:idx + 7])
+    idx += 7
+
+    status = data[idx]
+    delivered, text = _status_report_text(status)
+    return StatusReport(reference, recipient, scts, discharge, status, delivered, text)
+
+
+# --- USSD (e.g. balance / top-up codes like *123#) -------------------------
+
+def decode_ussd(data: str, dcs: int) -> str:
+    """Decode a +CUSD response payload according to its data coding scheme.
+
+    USSD uses the CBS data-coding scheme (TS 23.038 §5), not the SMS DCS:
+    in the "general data coding" groups (high nibble 0x4-0x7) bits 3-2 select
+    the alphabet; otherwise the default GSM 7-bit alphabet applies.
+    """
+    is_hex = bool(data) and len(data) % 2 == 0 and all(
+        c in "0123456789abcdefABCDEF" for c in data
+    )
+    if not is_hex:
+        return data  # modem returned plain text (AT+CSCS dependent)
+
+    raw = bytes.fromhex(data)
+    if 0x40 <= (dcs & 0xF0) <= 0x70:  # general data coding groups
+        alphabet = dcs & 0x0C
+        if alphabet == 0x08:
+            return raw.decode("utf-16-be", errors="replace")
+        if alphabet == 0x04:
+            return raw.decode("latin-1", errors="replace")
+        # alphabet == 0x00 -> fall through to GSM 7-bit
+
+    septet_count = (len(raw) * 8) // 7
+    septets = _unpack_7bit(raw, septet_count)
+    return _septets_to_text(septets).rstrip("\r").rstrip("@")

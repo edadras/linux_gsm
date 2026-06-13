@@ -12,6 +12,8 @@
 - ✅ **باز کردن قفل سیم با PIN** (`AT+CPIN`)
 - ✅ **دریافت بلادرنگ** با اعلان `+CMTI` (به‌علاوه‌ی polling به‌عنوان پشتیبان)
 - ✅ خواندن/تنظیم شماره‌ی مرکز پیام **SMSC** و نمایش اطلاعات مودم (سازنده/مدل/IMEI)
+- ✅ **USSD** (مثل `*123#` برای مانده/شارژ)
+- ✅ **گزارش تحویل (delivery report)**: درخواست هنگام ارسال و خواندن وضعیت تحویل
 
 ---
 
@@ -78,6 +80,13 @@ python -m gsm_sms list --port /dev/ttyUSB0
 
 # گوش دادن بلادرنگ به پیام‌های جدید (تا Ctrl-C). با --keep پیام‌ها حذف نمی‌شوند.
 python -m gsm_sms listen --port /dev/ttyUSB0
+
+# اجرای کد USSD (مثلاً مانده/شارژ) — کد را با کوتیشن بدهید
+python -m gsm_sms ussd --port /dev/ttyUSB0 --code '*123#'
+
+# ارسال با درخواست گزارش تحویل، سپس دیدن گزارش‌ها
+python -m gsm_sms send --port /dev/ttyUSB0 --to +98... --text "..." --report
+python -m gsm_sms reports --port /dev/ttyUSB0
 ```
 
 اگر `--port` را ندهید، اولین پورت سریال موجود به‌صورت خودکار انتخاب می‌شود. گزینه‌ی `-v` کل تبادل AT command را چاپ می‌کند (برای عیب‌یابی).
@@ -127,6 +136,25 @@ with GsmModem("/dev/ttyUSB0") as modem:
         modem.delete(sms)                    # حذف همه‌ی تکه‌های پیام (اختیاری)
 ```
 
+### USSD و گزارش تحویل
+
+```python
+from gsm_sms import GsmModem
+
+with GsmModem("/dev/ttyUSB0") as modem:
+    modem.wait_for_network()
+
+    # USSD: گرفتن مانده از اپراتور
+    print(modem.send_ussd("*555#"))
+
+    # ارسال با درخواست گزارش تحویل (TP-SRR)
+    refs = modem.send_sms("+989120000000", "متن", request_status=True)
+
+    # خواندن گزارش‌های تحویل رسیده
+    for r in modem.read_status_reports():
+        print(r.reference, r.recipient, r.delivered, r.status_text)
+```
+
 نمونه‌های کامل در پوشه‌ی [`examples/`](examples/) هستند.
 
 ---
@@ -135,7 +163,9 @@ with GsmModem("/dev/ttyUSB0") as modem:
 
 | متد | کار |
 |------|-----|
-| `send_sms(number, text)` | ارسال پیامک (یونیکد کامل، تقسیم خودکار پیام طولانی) |
+| `send_sms(number, text, request_status=False)` | ارسال پیامک؛ خروجی: reference پیام‌ها |
+| `send_ussd(code)` | اجرای کد USSD (مانده/شارژ) و گرفتن پاسخ |
+| `read_status_reports()` | خواندن گزارش‌های تحویل |
 | `read_all_sms(only_unread=False)` | خواندن پیام‌ها (چندتکه‌ای سرِ هم می‌شود) |
 | `listen(callback, delete_after=True)` | دریافت بلادرنگ پیام‌های جدید |
 | `wait_for_sms(poll_interval, timeout)` | صبر یک‌باره تا رسیدن پیام جدید |

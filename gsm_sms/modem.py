@@ -168,6 +168,24 @@ class GsmModem:
                 raise ModemError(f"Modem rejected send prompt: {buf!r}")
         raise ModemError("Timeout waiting for '>' send prompt")
 
+    def _read_until_match(self, prefix: str, timeout: float | None = None) -> str:
+        """Read lines until one starts with ``prefix`` (used for async URCs)."""
+        assert self._serial is not None, "modem not opened"
+        deadline = time.time() + (timeout if timeout is not None else self.timeout)
+        while time.time() < deadline:
+            raw = self._serial.readline()
+            if not raw:
+                continue
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            log.debug("<< %r", line)
+            if line.startswith(prefix):
+                return line
+            if _is_error_line(line):
+                raise ModemError(f"Modem error while waiting for {prefix!r}: {line}")
+        raise ModemError(f"Timeout waiting for {prefix!r}")
+
     def _cmd(self, command: str, timeout: float | None = None) -> list[str]:
         """Send an AT command and return its response lines (without final OK)."""
         self._write(command + "\r")
@@ -254,12 +272,21 @@ class GsmModem:
 
     # --- sending -----------------------------------------------------------
 
-    def send_sms(self, number: str, text: str) -> None:
-        """Send an SMS in PDU mode, splitting long messages into parts."""
+    def send_sms(
+        self, number: str, text: str, request_status: bool = False
+    ) -> list[int]:
+        """Send an SMS in PDU mode, splitting long messages into parts.
+
+        If ``request_status`` is set, a delivery report is requested. Returns
+        the message reference(s) (TP-MR) assigned by the modem — match these
+        against :meth:`read_status_reports` to confirm delivery.
+        """
         assert self._serial is not None, "modem not opened"
         ref = random.randint(0, 255)
-        parts = pdu.encode_submit_parts(number, text, ref=ref)
+        parts = pdu.encode_submit_parts(number, text, ref=ref,
+                                        request_status=request_status)
         self._cmd("AT+CMGF=0")
+        references: list[int] = []
         for pdu_hex, tpdu_len in parts:
             self._serial.reset_input_buffer()
             self._write(f"AT+CMGS={tpdu_len}\r")
@@ -268,30 +295,77 @@ class GsmModem:
             lines = self._read_until_result(timeout=max(self.timeout, 30.0))
             if any(_is_error_line(l) for l in lines):
                 raise ModemError(f"Sending failed: {lines!r}")
+            for line in lines:
+                if line.startswith("+CMGS:"):
+                    references.append(int(line.split(":")[1].strip()))
+        return references
+
+    def send_ussd(self, code: str, timeout: float = 30.0) -> str:
+        """Run a USSD code (e.g. '*123#' for balance) and return the response."""
+        assert self._serial is not None, "modem not opened"
+        self._cmd("AT+CMGF=1")  # USSD is independent of SMS mode; text mode is fine
+        try:
+            self._cmd('AT+CSCS="GSM"')
+        except ModemError:
+            pass
+        self._serial.reset_input_buffer()
+        # 1 = enable result presentation, 15 = default-alphabet DCS.
+        self._write(f'AT+CUSD=1,"{code}",15\r')
+        line = self._read_until_match("+CUSD:", timeout=timeout)
+        # +CUSD: <m>[,"<str>"[,<dcs>]]
+        body = line.split(":", 1)[1].strip()
+        fields = body.split(",", 2)
+        if len(fields) < 2:
+            raise ModemError(f"USSD failed or no response: {line!r}")
+        payload = fields[1].strip().strip('"')
+        dcs = int(fields[2]) if len(fields) > 2 and fields[2].strip().isdigit() else 15
+        self._cmd("AT+CUSD=2")  # cancel any pending USSD session
+        return pdu.decode_ussd(payload, dcs)
 
     # --- receiving ---------------------------------------------------------
 
-    def _read_raw(self, only_unread: bool) -> list[tuple[int, str, pdu.IncomingSms]]:
+    def _list_pdus(self, only_unread: bool) -> list[tuple[int, str, str]]:
+        """Return (index, status_code, pdu_hex) for every stored entry."""
         self._cmd("AT+CMGF=0")
         stat = 0 if only_unread else 4  # 0 = REC UNREAD, 4 = ALL
         lines = self._cmd(f"AT+CMGL={stat}", timeout=max(self.timeout, 15.0))
-        raw: list[tuple[int, str, pdu.IncomingSms]] = []
+        out: list[tuple[int, str, str]] = []
         i = 0
         while i < len(lines):
             header = lines[i]
             if header.startswith("+CMGL:") and i + 1 < len(lines):
                 meta = header[len("+CMGL:"):].split(",")
                 try:
-                    index = int(meta[0].strip())
-                    stat_code = meta[1].strip()
-                    incoming = pdu.decode_deliver(lines[i + 1].strip())
-                    raw.append((index, stat_code, incoming))
-                except Exception as exc:  # skip unparseable PDUs, keep going
-                    log.warning("Skipping unparseable message: %s", exc)
+                    out.append((int(meta[0].strip()), meta[1].strip(),
+                                lines[i + 1].strip()))
+                except (ValueError, IndexError):
+                    pass
                 i += 2
             else:
                 i += 1
+        return out
+
+    def _read_raw(self, only_unread: bool) -> list[tuple[int, str, pdu.IncomingSms]]:
+        raw: list[tuple[int, str, pdu.IncomingSms]] = []
+        for index, stat_code, pdu_hex in self._list_pdus(only_unread):
+            try:
+                if pdu.pdu_mti(pdu_hex) == pdu.MTI_STATUS_REPORT:
+                    continue  # status reports are returned by read_status_reports()
+                raw.append((index, stat_code, pdu.decode_deliver(pdu_hex)))
+            except Exception as exc:  # skip unparseable PDUs, keep going
+                log.warning("Skipping unparseable message: %s", exc)
         return raw
+
+    def read_status_reports(self) -> list[pdu.StatusReport]:
+        """Read any delivery (status) reports currently in storage."""
+        reports: list[pdu.StatusReport] = []
+        for _index, _stat, pdu_hex in self._list_pdus(only_unread=False):
+            try:
+                if pdu.pdu_mti(pdu_hex) == pdu.MTI_STATUS_REPORT:
+                    reports.append(pdu.decode_status_report(pdu_hex))
+            except Exception as exc:
+                log.warning("Skipping unparseable status report: %s", exc)
+        return reports
 
     @staticmethod
     def _reassemble(raw: list[tuple[int, str, pdu.IncomingSms]]) -> list[StoredSms]:

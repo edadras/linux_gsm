@@ -148,3 +148,56 @@ def test_reassemble_groups_multipart():
 def test_status_text():
     assert _status_text("0") == "REC UNREAD"
     assert _status_text('"1"') == "REC READ"
+
+
+# --- delivery report / status report ---------------------------------------
+
+def test_submit_status_request_sets_srr():
+    plain, _ = pdu.encode_submit("+1234567890", "hi")
+    with_sr, _ = pdu.encode_submit("+1234567890", "hi", request_status=True)
+    assert plain[2:4] == "11"      # first octet without SRR
+    assert with_sr[2:4] == "31"    # 0x11 | 0x20 (TP-SRR)
+
+
+def test_pdu_mti_discriminates():
+    deliver = _make_deliver("+1", "hi", use_ucs2=False)
+    assert pdu.pdu_mti(deliver) == pdu.MTI_DELIVER
+    # Build a minimal STATUS-REPORT: SMSC=00, first=02, MR=2A, RA=+1, SCTS, DT, status.
+    report = "0006" + "2A" + "0191" + "F1" + "62016131214480" + "62016131214480" + "00"
+    assert pdu.pdu_mti(report) == pdu.MTI_STATUS_REPORT
+
+
+def test_decode_status_report_delivered():
+    report = "0006" + "2A" + "0A91" + "2143658709" + "62016131214480" \
+        + "62016131214480" + "00"
+    sr = pdu.decode_status_report(report)
+    assert sr.reference == 0x2A
+    assert sr.recipient == "+1234567890"
+    assert sr.delivered is True
+    assert sr.status_text == "delivered"
+
+
+def test_decode_status_report_failure():
+    report = "0006" + "01" + "0A91" + "2143658709" + "62016131214480" \
+        + "62016131214480" + "41"  # status 0x41 -> permanent error
+    sr = pdu.decode_status_report(report)
+    assert sr.delivered is False
+    assert "permanent" in sr.status_text
+
+
+# --- USSD decoding ----------------------------------------------------------
+
+def test_decode_ussd_gsm7_packed():
+    # "Hi" packed as GSM-7: H=0x48, i=0x69 -> packed bytes "C834".
+    septets = pdu._gsm7_to_septets("Hi")
+    packed, _ = pdu._pack_7bit(septets)
+    assert pdu.decode_ussd(packed.hex().upper(), 15) == "Hi"
+
+
+def test_decode_ussd_ucs2():
+    text = "موجودی شما"
+    assert pdu.decode_ussd(text.encode("utf-16-be").hex().upper(), 0x48) == text
+
+
+def test_decode_ussd_plain_text():
+    assert pdu.decode_ussd("Your balance is 5.00", 0) == "Your balance is 5.00"
