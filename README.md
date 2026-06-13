@@ -4,7 +4,14 @@
 
 > Send and receive SMS on Linux through a USB-connected GSM modem or mobile phone, from Python code.
 
-این کتابخانه با **AT command** روی پورت سریال کار می‌کند و برای بدنه‌ی پیام از **حالت PDU** استفاده می‌کند، بنابراین متن **فارسی/عربی و اموجی** کاملاً پشتیبانی می‌شود.
+این کتابخانه با **AT command** روی پورت سریال کار می‌کند و برای بدنه‌ی پیام از **حالت PDU** استفاده می‌کند.
+
+**امکانات:**
+- ✅ متن **فارسی/عربی و اموجی** (یونیکد UCS2) و انگلیسی (GSM-7)
+- ✅ **پیام‌های طولانی**: ارسال خودکار به‌صورت چندتکه‌ای (concatenated/UDH) و سرِ هم کردن خودکار در دریافت
+- ✅ **باز کردن قفل سیم با PIN** (`AT+CPIN`)
+- ✅ **دریافت بلادرنگ** با اعلان `+CMTI` (به‌علاوه‌ی polling به‌عنوان پشتیبان)
+- ✅ خواندن/تنظیم شماره‌ی مرکز پیام **SMSC** و نمایش اطلاعات مودم (سازنده/مدل/IMEI)
 
 ---
 
@@ -57,20 +64,23 @@ pip install -e .          # یا: pip install -r requirements.txt
 # لیست پورت‌های موجود
 python -m gsm_sms ports
 
-# وضعیت سیگنال و ثبت در شبکه
+# اطلاعات مودم/سیم/شبکه/سیگنال
 python -m gsm_sms info --port /dev/ttyUSB0
 
-# ارسال پیامک (متن فارسی هم کار می‌کند)
+# ارسال پیامک (فارسی و طولانی هم کار می‌کند)
 python -m gsm_sms send --port /dev/ttyUSB0 --to +989120000000 --text "سلام دنیا"
+
+# اگر سیم‌کارت PIN دارد:
+python -m gsm_sms send --port /dev/ttyUSB0 --pin 1234 --to +98... --text "..."
 
 # خواندن پیام‌های ذخیره‌شده
 python -m gsm_sms list --port /dev/ttyUSB0
 
-# گوش دادن به پیام‌های جدید (تا Ctrl-C)
+# گوش دادن بلادرنگ به پیام‌های جدید (تا Ctrl-C). با --keep پیام‌ها حذف نمی‌شوند.
 python -m gsm_sms listen --port /dev/ttyUSB0
 ```
 
-اگر `--port` را ندهید، اولین پورت سریال موجود به‌صورت خودکار انتخاب می‌شود.
+اگر `--port` را ندهید، اولین پورت سریال موجود به‌صورت خودکار انتخاب می‌شود. گزینه‌ی `-v` کل تبادل AT command را چاپ می‌کند (برای عیب‌یابی).
 
 ---
 
@@ -81,26 +91,40 @@ python -m gsm_sms listen --port /dev/ttyUSB0
 ```python
 from gsm_sms import GsmModem
 
-with GsmModem("/dev/ttyUSB0") as modem:
+# pin اختیاری است؛ فقط اگر سیم‌کارت قفل باشد لازم است.
+with GsmModem("/dev/ttyUSB0", pin="1234") as modem:
     modem.wait_for_network()                 # صبر تا ثبت در شبکه
-    modem.send_sms("+989120000000", "سلام! Hello 🌍")
+    # پیام‌های طولانی به‌صورت خودکار چندتکه‌ای ارسال می‌شوند:
+    modem.send_sms("+989120000000", "سلام! Hello 🌍 " * 20)
 ```
 
-### دریافت
+### دریافت (بلادرنگ)
 
 ```python
 from gsm_sms import GsmModem
 
 with GsmModem("/dev/ttyUSB0") as modem:
-    # خواندن همه‌ی پیام‌های موجود
-    for sms in modem.read_all_sms():
-        print(sms.index, sms.status, sms.sender, sms.timestamp, sms.text)
+    def on_message(sms):
+        print(sms.sender, sms.timestamp, sms.text)
 
-    # صبر تا رسیدن پیام‌های جدید (خوانده‌نشده)
-    new_messages = modem.wait_for_sms(poll_interval=5)
-    for sms in new_messages:
+    # listen با اعلان +CMTI بلادرنگ کار می‌کند و چندتکه‌ای‌ها را سرِ هم می‌کند.
+    # پیام‌ها به‌صورت پیش‌فرض بعد از پردازش حذف می‌شوند (delete_after=False برای نگه‌داشتن).
+    modem.listen(on_message)
+```
+
+### دریافت (یک‌بار / polling)
+
+```python
+from gsm_sms import GsmModem
+
+with GsmModem("/dev/ttyUSB0") as modem:
+    for sms in modem.read_all_sms():         # همه‌ی پیام‌ها (چندتکه‌ای سرِ هم شده)
+        print(sms.all_indices, sms.status, sms.sender, sms.text)
+
+    new = modem.wait_for_sms(poll_interval=5)  # صبر تا رسیدن پیام جدید
+    for sms in new:
         print("جدید:", sms.sender, sms.text)
-        modem.delete_sms(sms.index)          # حذف بعد از پردازش (اختیاری)
+        modem.delete(sms)                    # حذف همه‌ی تکه‌های پیام (اختیاری)
 ```
 
 نمونه‌های کامل در پوشه‌ی [`examples/`](examples/) هستند.
@@ -111,10 +135,14 @@ with GsmModem("/dev/ttyUSB0") as modem:
 
 | متد | کار |
 |------|-----|
-| `send_sms(number, text)` | ارسال پیامک (PDU، یونیکد کامل) |
-| `read_all_sms(only_unread=False)` | خواندن پیام‌های ذخیره‌شده |
-| `wait_for_sms(poll_interval, timeout)` | صبر تا رسیدن پیام جدید |
-| `delete_sms(index)` / `delete_all_sms()` | حذف پیام |
+| `send_sms(number, text)` | ارسال پیامک (یونیکد کامل، تقسیم خودکار پیام طولانی) |
+| `read_all_sms(only_unread=False)` | خواندن پیام‌ها (چندتکه‌ای سرِ هم می‌شود) |
+| `listen(callback, delete_after=True)` | دریافت بلادرنگ پیام‌های جدید |
+| `wait_for_sms(poll_interval, timeout)` | صبر یک‌باره تا رسیدن پیام جدید |
+| `delete(sms)` / `delete_sms(index)` / `delete_all_sms()` | حذف پیام |
+| `unlock_sim(pin)` / `pin_status()` | باز کردن قفل سیم |
+| `get_smsc()` / `set_smsc(number)` | شماره‌ی مرکز پیام |
+| `modem_info()` | سازنده/مدل/فرم‌ور/IMEI |
 | `signal_quality()` | کیفیت سیگنال (CSQ، عدد ۰ تا ۳۱) |
 | `network_registered()` / `wait_for_network()` | وضعیت ثبت در شبکه |
 
@@ -124,8 +152,8 @@ with GsmModem("/dev/ttyUSB0") as modem:
 
 - **`Permission denied` روی پورت** → کاربر را به گروه `dialout` اضافه کنید (بخش ۲).
 - **`Timeout waiting for modem response`** → پورت اشتباه است؛ پورت دیگری (`ttyUSB1` و...) را امتحان کنید، یا baud را عوض کنید (`--baud 9600`).
-- **سیم‌کارت PIN دارد** → ابتدا PIN را غیرفعال کنید یا کد را برای ارسال `AT+CPIN="1234"` توسعه دهید.
-- **پیام ارسال نمی‌شود (`+CMS ERROR`)** → شماره‌ی مرکز پیام (SMSC) روی سیم تنظیم نیست؛ با AT+CSCA آن را تنظیم کنید.
+- **سیم‌کارت PIN دارد** → هنگام ساخت `GsmModem(..., pin="1234")` یا با `--pin 1234` در CLI آن را بدهید.
+- **پیام ارسال نمی‌شود (`+CMS ERROR`)** → شماره‌ی مرکز پیام (SMSC) روی سیم تنظیم نیست؛ با `modem.set_smsc("+98...")` تنظیمش کنید (شماره‌ی SMSC اپراتور خودتان).
 - **گوشی اندرویدی پورت AT نمی‌سازد** → از یک دانگل GSM استفاده کنید؛ مطمئن‌ترین راه است.
 
 ---
